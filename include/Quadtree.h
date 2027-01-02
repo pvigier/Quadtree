@@ -30,12 +30,12 @@ public:
 
     void add(const T& value)
     {
-        add(mRoot.get(), 0, mBox, value);
+        add(mRoot.get(), 0, mBox, value, mGetBox(value));
     }
 
     void remove(const T& value)
     {
-        remove(mRoot.get(), mBox, value);
+        remove(mRoot.get(), mBox, value, mGetBox(value));
     }
 
     std::vector<T> query(const Box<Float>& box) const
@@ -48,7 +48,31 @@ public:
     std::vector<std::pair<T, T>> findAllIntersections() const
     {
         auto intersections = std::vector<std::pair<T, T>>();
-        findAllIntersections(mRoot.get(), intersections);
+        if (isLeaf(mRoot.get()))
+        {
+            const auto count = mRoot->values.size();
+            if (count <= 1)
+                return intersections;
+            if (count <= Threshold)
+            {
+                std::array<Bounds, Threshold> localBounds;
+                for (auto k = std::size_t(0); k < count; ++k)
+                    localBounds[k] = toBounds(mGetBox(mRoot->values[k]));
+                for (auto i = std::size_t(0); i < count; ++i)
+                {
+                    const auto bi = localBounds[i];
+                    for (auto j = std::size_t(0); j < i; ++j)
+                    {
+                        if (intersects(bi, localBounds[j]))
+                            intersections.emplace_back(mRoot->values[i], mRoot->values[j]);
+                    }
+                }
+                return intersections;
+            }
+        }
+        auto scratchBounds = std::vector<Bounds>();
+        auto scratchValues = std::vector<const T*>();
+        findAllIntersections(mRoot.get(), mBox, 0, 0, scratchBounds, scratchValues, intersections);
         return intersections;
     }
 
@@ -61,6 +85,14 @@ private:
     static constexpr auto Threshold = std::size_t(16);
     static constexpr auto MaxDepth = std::size_t(8);
 
+    struct Bounds
+    {
+        Float left;
+        Float top;
+        Float right;
+        Float bottom;
+    };
+
     struct Node
     {
         std::array<std::unique_ptr<Node>, 4> children;
@@ -72,6 +104,17 @@ private:
     GetBox mGetBox;
     Equal mEqual;
 
+    static constexpr Bounds toBounds(const Box<Float>& box) noexcept
+    {
+        return Bounds{box.left, box.top, box.getRight(), box.getBottom()};
+    }
+
+    static constexpr bool intersects(const Bounds& a, const Bounds& b) noexcept
+    {
+        return !((a.left >= b.right) | (a.right <= b.left) |
+            (a.top >= b.bottom) | (a.bottom <= b.top));
+    }
+
     bool isLeaf(const Node* node) const
     {
         return !static_cast<bool>(node->children[0]);
@@ -79,87 +122,57 @@ private:
 
     Box<Float> computeBox(const Box<Float>& box, int i) const
     {
-        auto origin = box.getTopLeft();
+        assert(i >= 0 && i < 4 && "Invalid child index");
         auto childSize = box.getSize() / static_cast<Float>(2);
-        switch (i)
-        {
-            // North West
-            case 0:
-                return Box<Float>(origin, childSize);
-            // Norst East
-            case 1:
-                return Box<Float>(Vector2<Float>(origin.x + childSize.x, origin.y), childSize);
-            // South West
-            case 2:
-                return Box<Float>(Vector2<Float>(origin.x, origin.y + childSize.y), childSize);
-            // South East
-            case 3:
-                return Box<Float>(origin + childSize, childSize);
-            default:
-                assert(false && "Invalid child index");
-                return Box<Float>();
-        }
+        auto origin = Vector2<Float>(
+            ((i & 1) != 0) ? box.left + childSize.x : box.left,
+            ((i & 2) != 0) ? box.top + childSize.y : box.top);
+        return Box<Float>(origin, childSize);
+    }
+
+    static int getQuadrant(const Vector2<Float>& center, const Box<Float>& valueBox) noexcept
+    {
+        const auto x = (valueBox.getRight() < center.x) ? 0 : ((valueBox.left >= center.x) ? 1 : -1);
+        const auto y = (valueBox.getBottom() < center.y) ? 0 : ((valueBox.top >= center.y) ? 2 : -1);
+        return (x >= 0 && y >= 0) ? (x | y) : -1;
     }
 
     int getQuadrant(const Box<Float>& nodeBox, const Box<Float>& valueBox) const
     {
-        auto center = nodeBox.getCenter();
-        // West
-        if (valueBox.getRight() < center.x)
-        {
-            // North West
-            if (valueBox.getBottom() < center.y)
-                return 0;
-            // South West
-            else if (valueBox.top >= center.y)
-                return 2;
-            // Not contained in any quadrant
-            else
-                return -1;
-        }
-        // East
-        else if (valueBox.left >= center.x)
-        {
-            // North East
-            if (valueBox.getBottom() < center.y)
-                return 1;
-            // South East
-            else if (valueBox.top >= center.y)
-                return 3;
-            // Not contained in any quadrant
-            else
-                return -1;
-        }
-        // Not contained in any quadrant
-        else
-            return -1;
+        return getQuadrant(nodeBox.getCenter(), valueBox);
     }
 
-    void add(Node* node, std::size_t depth, const Box<Float>& box, const T& value)
+    void add(Node* node, std::size_t depth, Box<Float> box, const T& value, const Box<Float>& valueBox)
     {
-        assert(node != nullptr);
-        assert(box.contains(mGetBox(value)));
-        if (isLeaf(node))
+        while (true)
         {
-            // Insert the value in this node if possible
-            if (depth >= MaxDepth || node->values.size() < Threshold)
-                node->values.push_back(value);
-            // Otherwise, we split and we try again
-            else
+            assert(node != nullptr);
+            assert(box.contains(valueBox));
+            if (isLeaf(node))
             {
+                // Insert the value in this node if possible
+                if (depth >= MaxDepth || node->values.size() < Threshold)
+                {
+                    node->values.push_back(value);
+                    return;
+                }
+                // Otherwise, we split and continue into the appropriate child
                 split(node, box);
-                add(node, depth, box, value);
             }
-        }
-        else
-        {
-            auto i = getQuadrant(box, mGetBox(value));
+            const auto i = getQuadrant(box, valueBox);
             // Add the value in a child if the value is entirely contained in it
             if (i != -1)
-                add(node->children[static_cast<std::size_t>(i)].get(), depth + 1, computeBox(box, i), value);
+            {
+                node = node->children[static_cast<std::size_t>(i)].get();
+                ++depth;
+                box = computeBox(box, i);
+            }
             // Otherwise, we add the value in the current node
             else
+            {
                 node->values.push_back(value);
+                return;
+            }
         }
     }
 
@@ -170,23 +183,28 @@ private:
         // Create children
         for (auto& child : node->children)
             child = std::make_unique<Node>();
-        // Assign values to children
-        auto newValues = std::vector<T>(); // New values for this node
-        for (const auto& value : node->values)
+        // Assign values to children and compact remaining values in place
+        const auto center = box.getCenter();
+        auto writeIdx = std::size_t(0);
+        for (auto readIdx = std::size_t(0); readIdx < node->values.size(); ++readIdx)
         {
-            auto i = getQuadrant(box, mGetBox(value));
+            const auto i = getQuadrant(center, mGetBox(node->values[readIdx]));
             if (i != -1)
-                node->children[static_cast<std::size_t>(i)]->values.push_back(value);
+                node->children[static_cast<std::size_t>(i)]->values.push_back(std::move(node->values[readIdx]));
             else
-                newValues.push_back(value);
+            {
+                if (writeIdx != readIdx)
+                    node->values[writeIdx] = std::move(node->values[readIdx]);
+                ++writeIdx;
+            }
         }
-        node->values = std::move(newValues);
+        node->values.erase(node->values.begin() + static_cast<std::ptrdiff_t>(writeIdx), node->values.end());
     }
 
-    bool remove(Node* node, const Box<Float>& box, const T& value)
+    bool remove(Node* node, const Box<Float>& box, const T& value, const Box<Float>& valueBox)
     {
         assert(node != nullptr);
-        assert(box.contains(mGetBox(value)));
+        assert(box.contains(valueBox));
         if (isLeaf(node))
         {
             // Remove the value from node
@@ -196,10 +214,10 @@ private:
         else
         {
             // Remove the value in a child if the value is entirely contained in it
-            auto i = getQuadrant(box, mGetBox(value));
+            const auto i = getQuadrant(box, valueBox);
             if (i != -1)
             {
-                if (remove(node->children[static_cast<std::size_t>(i)].get(), computeBox(box, i), value))
+                if (remove(node->children[static_cast<std::size_t>(i)].get(), computeBox(box, i), value, valueBox))
                     return tryMerge(node);
             }
             // Otherwise, we remove the value from the current node
@@ -269,46 +287,126 @@ private:
         }
     }
 
-    void findAllIntersections(Node* node, std::vector<std::pair<T, T>>& intersections) const
+    void findLeafIntersections(const std::vector<T>& values, const Bounds* nodeBounds,
+        std::size_t ancBegin, std::size_t ancEnd,
+        const std::vector<Bounds>& scratchBounds, const std::vector<const T*>& scratchValues,
+        std::vector<std::pair<T, T>>& intersections) const
     {
-        // Find intersections between values stored in this node
-        // Make sure to not report the same intersection twice
-        for (auto i = std::size_t(0); i < node->values.size(); ++i)
+        const auto count = values.size();
+        // Find intersections between values stored in this leaf
+        for (auto i = std::size_t(0); i < count; ++i)
         {
+            const auto bi = nodeBounds[i];
             for (auto j = std::size_t(0); j < i; ++j)
             {
-                if (mGetBox(node->values[i]).intersects(mGetBox(node->values[j])))
-                    intersections.emplace_back(node->values[i], node->values[j]);
+                if (intersects(bi, nodeBounds[j]))
+                    intersections.emplace_back(values[i], values[j]);
             }
         }
-        if (!isLeaf(node))
+        // Find intersections between active ancestors and values stored in this leaf
+        for (auto a = ancBegin; a < ancEnd; ++a)
         {
-            // Values in this node can intersect values in descendants
-            for (const auto& child : node->children)
+            const auto ba = scratchBounds[a];
+            const auto& ancVal = *scratchValues[a];
+            for (auto j = std::size_t(0); j < count; ++j)
             {
-                for (const auto& value : node->values)
-                    findIntersectionsInDescendants(child.get(), value, intersections);
+                if (intersects(ba, nodeBounds[j]))
+                    intersections.emplace_back(ancVal, values[j]);
             }
-            // Find intersections in children
-            for (const auto& child : node->children)
-                findAllIntersections(child.get(), intersections);
         }
     }
 
-    void findIntersectionsInDescendants(Node* node, const T& value, std::vector<std::pair<T, T>>& intersections) const
+    void findAllIntersections(const Node* node, const Box<Float>& box,
+        std::size_t ancBegin, std::size_t ancEnd,
+        std::vector<Bounds>& scratchBounds, std::vector<const T*>& scratchValues,
+        std::vector<std::pair<T, T>>& intersections) const
     {
-        // Test against the values stored in this node
-        for (const auto& other : node->values)
+        const auto count = node->values.size();
+        if (isLeaf(node))
         {
-            if (mGetBox(value).intersects(mGetBox(other)))
-                intersections.emplace_back(value, other);
+            if (count == 0)
+                return;
+            if (count <= Threshold)
+            {
+                std::array<Bounds, Threshold> localBounds;
+                for (auto k = std::size_t(0); k < count; ++k)
+                    localBounds[k] = toBounds(mGetBox(node->values[k]));
+                findLeafIntersections(node->values, localBounds.data(), ancBegin, ancEnd,
+                    scratchBounds, scratchValues, intersections);
+                return;
+            }
+            const auto nodeBegin = ancEnd;
+            scratchBounds.resize(nodeBegin + count);
+            for (auto k = std::size_t(0); k < count; ++k)
+                scratchBounds[nodeBegin + k] = toBounds(mGetBox(node->values[k]));
+            findLeafIntersections(node->values, scratchBounds.data() + nodeBegin, ancBegin, ancEnd,
+                scratchBounds, scratchValues, intersections);
+            scratchBounds.resize(ancEnd);
+            return;
         }
-        // Test against values stored into descendants of this node
-        if (!isLeaf(node))
+
+        const auto nodeBegin = ancEnd;
+        const auto nodeEnd = nodeBegin + count;
+        if (count > 0)
         {
-            for (const auto& child : node->children)
-                findIntersectionsInDescendants(child.get(), value, intersections);
+            scratchBounds.resize(nodeEnd);
+            scratchValues.resize(nodeEnd);
+            for (auto k = std::size_t(0); k < count; ++k)
+            {
+                const auto& value = node->values[k];
+                scratchBounds[nodeBegin + k] = toBounds(mGetBox(value));
+                scratchValues[nodeBegin + k] = &value;
+            }
+            // Find intersections between values stored in this node
+            for (auto i = nodeBegin; i < nodeEnd; ++i)
+            {
+                const auto bi = scratchBounds[i];
+                for (auto j = nodeBegin; j < i; ++j)
+                {
+                    if (intersects(bi, scratchBounds[j]))
+                        intersections.emplace_back(*scratchValues[i], *scratchValues[j]);
+                }
+            }
+            // Find intersections between active ancestors and values stored in this node
+            for (auto a = ancBegin; a < ancEnd; ++a)
+            {
+                const auto ba = scratchBounds[a];
+                const auto& ancVal = *scratchValues[a];
+                for (auto j = nodeBegin; j < nodeEnd; ++j)
+                {
+                    if (intersects(ba, scratchBounds[j]))
+                        intersections.emplace_back(ancVal, *scratchValues[j]);
+                }
+            }
         }
+        const auto hasCandidates = (ancBegin < nodeEnd);
+        for (auto i = std::size_t(0); i < node->children.size(); ++i)
+        {
+            const auto* child = node->children[i].get();
+            if (isLeaf(child) && child->values.empty())
+                continue;
+            const auto childBox = computeBox(box, static_cast<int>(i));
+            const auto childAncBegin = nodeEnd;
+            if (hasCandidates)
+            {
+                const auto childBounds = toBounds(childBox);
+                for (auto a = ancBegin; a < nodeEnd; ++a)
+                {
+                    if (intersects(scratchBounds[a], childBounds))
+                    {
+                        scratchBounds.push_back(scratchBounds[a]);
+                        scratchValues.push_back(scratchValues[a]);
+                    }
+                }
+            }
+            const auto childAncEnd = scratchBounds.size();
+            findAllIntersections(child, childBox, childAncBegin, childAncEnd,
+                scratchBounds, scratchValues, intersections);
+            scratchBounds.resize(nodeEnd);
+            scratchValues.resize(nodeEnd);
+        }
+        scratchBounds.resize(ancEnd);
+        scratchValues.resize(ancEnd);
     }
 };
 
