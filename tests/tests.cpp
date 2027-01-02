@@ -234,6 +234,117 @@ TEST_P(QuadtreeTest, AddRemoveAndFindAllIntersectionsTest)
 INSTANTIATE_TEST_CASE_P(SmallValues, QuadtreeTest, ::testing::Range(1ul, 200ul));
 INSTANTIATE_TEST_CASE_P(Power10, QuadtreeTest, ::testing::Values(1, 10, 100, 1000, 10000));
 
+TEST(QuadtreeEdgeCases, EmptyAndSingleLeafIntersections)
+{
+    auto getBox = [](Node* node) { return node->box; };
+    auto box = Box(0.0f, 0.0f, 1.0f, 1.0f);
+    for (std::size_t n : {std::size_t(0), std::size_t(1), std::size_t(2), std::size_t(16)})
+    {
+        auto nodes = std::vector<Node>(n);
+        for (auto i = std::size_t(0); i < n; ++i)
+            nodes[i] = Node{Box(0.1f + 0.01f * static_cast<float>(i), 0.1f, 0.025f, 0.025f), i};
+        auto quadtree = Quadtree<Node*, decltype(getBox)>(box, getBox);
+        for (auto& node : nodes)
+            quadtree.add(&node);
+        ASSERT_TRUE(checkIntersections(quadtree.findAllIntersections(), findAllIntersections(nodes, {})));
+    }
+}
+
+TEST(QuadtreeEdgeCases, MaxDepthOverflowLeafAndAncestors)
+{
+    auto getBox = [](Node* node) { return node->box; };
+    auto box = Box(0.0f, 0.0f, 1.0f, 1.0f);
+    auto nodes = std::vector<Node>();
+    auto id = std::size_t(0);
+    // 24 colocated boxes force a leaf at MaxDepth=8 with count > Threshold (16)
+    for (int k = 0; k < 24; ++k)
+        nodes.push_back(Node{Box(0.125f, 0.125f, 0.0005f, 0.0005f), id++});
+    // Ancestor boxes straddling centerlines and overlapping the deep cluster
+    nodes.push_back(Node{Box(0.1f, 0.1f, 0.45f, 0.45f), id++});
+    nodes.push_back(Node{Box(0.0f, 0.12f, 0.6f, 0.02f), id++});
+    // Disjoint box in SE quadrant to verify ancestor pruning and empty-leaf skipping
+    nodes.push_back(Node{Box(0.75f, 0.75f, 0.1f, 0.1f), id++});
+
+    auto quadtree = Quadtree<Node*, decltype(getBox)>(box, getBox);
+    for (auto& node : nodes)
+        quadtree.add(&node);
+
+    ASSERT_TRUE(checkIntersections(quadtree.findAllIntersections(), findAllIntersections(nodes, {})));
+    for (const auto& node : nodes)
+        ASSERT_TRUE(checkIntersections(quadtree.query(node.box), query(node.box, nodes, {})));
+}
+
+TEST(QuadtreeEdgeCases, QuadrantBoundariesTouchingAndDenseRoot)
+{
+    auto getBox = [](Node* node) { return node->box; };
+    auto box = Box(0.0f, 0.0f, 1.0f, 1.0f);
+    auto nodes = std::vector<Node>();
+    auto id = std::size_t(0);
+    // Boxes touching edges exactly (must not intersect) and sitting on 0.25/0.5/0.75 splits
+    const float coords[] = {0.0f, 0.25f, 0.49f, 0.5f, 0.75f};
+    for (float x : coords)
+    {
+        for (float y : coords)
+        {
+            nodes.push_back(Node{Box(x, y, 0.25f, 0.25f), id++});
+            nodes.push_back(Node{Box(x, y, 0.01f, 0.01f), id++});
+        }
+    }
+    // Boxes strictly on each side of x=0.5 and y=0.5 (all 4 quadrants + straddling)
+    nodes.push_back(Node{Box(0.2f, 0.2f, 0.1f, 0.1f), id++});
+    nodes.push_back(Node{Box(0.7f, 0.2f, 0.1f, 0.1f), id++});
+    nodes.push_back(Node{Box(0.2f, 0.7f, 0.1f, 0.1f), id++});
+    nodes.push_back(Node{Box(0.7f, 0.7f, 0.1f, 0.1f), id++});
+    // Dense overlapping boxes kept in root node
+    for (int k = 0; k < 20; ++k)
+        nodes.push_back(Node{Box(0.1f + 0.005f * static_cast<float>(k), 0.1f, 0.7f, 0.7f), id++});
+
+    auto quadtree = Quadtree<Node*, decltype(getBox)>(box, getBox);
+    for (auto& node : nodes)
+        quadtree.add(&node);
+
+    ASSERT_TRUE(checkIntersections(quadtree.findAllIntersections(), findAllIntersections(nodes, {})));
+    for (const auto& node : nodes)
+        ASSERT_TRUE(checkIntersections(quadtree.query(node.box), query(node.box, nodes, {})));
+}
+
+TEST(QuadtreeEdgeCases, DoubleAndIntCoordinatesAndFullRemoveMerge)
+{
+    struct IntNode
+    {
+        Box<int> box;
+        std::size_t id;
+    };
+    auto getIntBox = [](IntNode* node) { return node->box; };
+    auto intNodes = std::vector<IntNode>();
+    for (int i = 0; i < 40; ++i)
+        intNodes.push_back(IntNode{Box<int>((i * 23) % 900, (i * 41) % 900, 64, 64), static_cast<std::size_t>(i)});
+    auto intTree = Quadtree<IntNode*, decltype(getIntBox), std::equal_to<IntNode*>, int>(
+        Box<int>(0, 0, 1024, 1024), getIntBox);
+    for (auto& n : intNodes)
+        intTree.add(&n);
+
+    auto qtPairs = intTree.findAllIntersections();
+    auto expectedCount = std::size_t(0);
+    for (auto i = std::size_t(0); i < intNodes.size(); ++i)
+    {
+        for (auto j = std::size_t(0); j < i; ++j)
+        {
+            if (intNodes[i].box.intersects(intNodes[j].box))
+                ++expectedCount;
+        }
+    }
+    ASSERT_EQ(qtPairs.size(), expectedCount);
+
+    // Remove all elements to verify full tryMerge back to empty leaf, then re-insert
+    for (auto& n : intNodes)
+        intTree.remove(&n);
+    ASSERT_TRUE(intTree.findAllIntersections().empty());
+    for (auto& n : intNodes)
+        intTree.add(&n);
+    ASSERT_EQ(intTree.findAllIntersections().size(), expectedCount);
+}
+
 int main(int argc, char **argv)
 {
     ::testing::InitGoogleTest(&argc, argv);
